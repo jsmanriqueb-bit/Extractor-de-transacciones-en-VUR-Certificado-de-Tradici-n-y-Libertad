@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""
+Script: extractor_folios.py
+Descripción: Automatización en Python para extraer información catastral y registral 
+             de Certificados de Tradición y Libertad en PDF, exportando a un Excel.
+"""
+
+import os
+import re
+import tkinter as tk
+from tkinter import filedialog
+import pandas as pd
+
+# Intentar importar pdfplumber o pypdf como alternativa de lectura de PDF
+try:
+    import pdfplumber
+    PDF_READER = "pdfplumber"
+except ImportError:
+    try:
+        import pypdf
+        PDF_READER = "pypdf"
+    except ImportError:
+        PDF_READER = "none"
+
+def seleccionar_carpeta():
+    """Abre una ventana para seleccionar la carpeta con los PDFs."""
+    root = tk.Tk()
+    root.withdraw() 
+    root.attributes('-topmost', True) 
+    
+    print("Por favor, selecciona la carpeta que contiene los PDFs en la ventana emergente...")
+    ruta_carpeta = filedialog.askdirectory(title="Seleccionar carpeta con Certificados PDF")
+    return ruta_carpeta
+
+def extraer_texto_pdf(ruta_pdf):
+    """Lee el archivo PDF y extrae todo su contenido de texto."""
+    texto_completo = ""
+    if PDF_READER == "pdfplumber":
+        with pdfplumber.open(ruta_pdf) as pdf:
+            for pagina in pdf.pages:
+                texto_pagina = pagina.extract_text()
+                if texto_pagina:
+                    texto_completo += texto_pagina + "\n"
+    elif PDF_READER == "pypdf":
+        reader = pypdf.PdfReader(ruta_pdf)
+        for pagina in reader.pages:
+            texto_pagina = pagina.extract_text()
+            if texto_pagina:
+                texto_completo += texto_pagina + "\n"
+    else:
+        raise ImportError("Se requiere la librería 'pdfplumber' o 'pypdf'. Instálalas en la terminal con: pip install pdfplumber pypdf")
+    
+    return texto_completo
+
+def analizar_folio(texto_pdf, nombre_archivo):
+    """Aplica Regex para extraer los datos y segmentar las anotaciones."""
+    registros = []
+    
+    # 1. Extraer Municipio
+    match_municipio = re.search(r'(?:Círculo de|Oficina de Registro de Instrumentos Públicos de|Oficina de Registro de):\s*([A-Za-zÀ-ÿ\s]+)', texto_pdf, re.IGNORECASE)
+    municipio = match_municipio.group(1).strip().split('\n')[0] if match_municipio else "NO ENCONTRADO"
+    
+    # 2. Extraer FMI
+    match_fmi = re.search(r'(?:Matrícula Inmobiliaria No:|Nro\s*Matrícula|Folio de Matrícula):\s*([\d-]+)', texto_pdf, re.IGNORECASE)
+    if not match_fmi:
+        match_fmi = re.search(r'\b\d{3}-\d+\b', texto_pdf)
+    fmi = match_fmi.group(0).strip() if match_fmi else "NO ENCONTRADO"
+
+    # 3. Dividir el documento por Anotaciones
+    bloques_anotacion = re.split(r'ANOTACION:\s*Nro', texto_pdf, flags=re.IGNORECASE)
+    anotaciones = bloques_anotacion[1:]
+    
+    anotaciones_validas = []
+
+    for i, bloque in enumerate(anotaciones, start=1):
+        texto_bloque = "ANOTACION: Nro " + bloque
+        
+        # Verificar si hay VALOR ACTO
+        tiene_valor = re.search(r'VALOR ACTO:\s*\$\s*([\d\.,]+)', texto_bloque, re.IGNORECASE)
+        
+        if tiene_valor:
+            match_num = re.search(r'^\s*(\d+)', bloque)
+            num_anotacion = match_num.group(1) if match_num else str(i)
+            
+            match_fecha = re.search(r'Fecha:\s*([\d-]+)', texto_bloque, re.IGNORECASE)
+            fecha = match_fecha.group(1) if match_fecha else ""
+            
+            # CORRECCIÓN DE LÍNEAS 114 Y 119: Se usa (.*) para evitar el error de salto de línea
+            match_doc = re.search(r'Doc:\s*(.*)', texto_bloque, re.IGNORECASE)
+            doc_escritura = match_doc.group(1).strip() if match_doc else ""
+            
+            match_concepto = re.search(r'ESPECIFICACION:\s*(.*)', texto_bloque, re.IGNORECASE)
+            concepto = match_concepto.group(1).strip() if match_concepto else ""
+            
+            valor_str = tiene_valor.group(1)
+            valor_limpio = valor_str.replace('.', '').replace(',', '.')
+            try:
+                cuanto = float(valor_limpio)
+            except ValueError:
+                cuanto = valor_str 
+            
+            match_ha = re.search(r'(\d+(?:[\.,]\d+)?)\s*(?:Hectáreas|Hectareas|HA)\b', texto_bloque, re.IGNORECASE)
+            match_m2 = re.search(r'(\d+(?:[\.,]\d+)?)\s*(?:Metros cuadrados|m2|mt2|mts2)\b', texto_bloque, re.IGNORECASE)
+            
+            ha = match_ha.group(1).replace(',', '.') if match_ha else ""
+            m2 = match_m2.group(1).replace(',', '.') if match_m2 else ""
+            
+            ha = float(ha) if ha else None
+            m2 = float(m2) if m2 else None
+            
+            anotaciones_validas.append({
+                "municipio": municipio,
+                "FMI": fmi,
+                "PRESENTA VENTAS (SI / NO)?": "SI",
+                "FECHA": fecha,
+                "CONCEPTO": concepto,
+                "CUANTO": cuanto,
+                "HA": ha,
+                "m2": m2,
+                "No Anotacion": num_anotacion,
+                "DOC (ESCRITURA)": doc_escritura
+            })
+            
+    if anotaciones_validas:
+        registros.extend(anotaciones_validas)
+    else:
+        registros.append({
+            "municipio": municipio,
+            "FMI": fmi,
+            "PRESENTA VENTAS (SI / NO)?": "NO",
+            "FECHA": "",
+            "CONCEPTO": "Sin transacciones con cuantía reportadas",
+            "CUANTO": None,
+            "HA": None,
+            "m2": None,
+            "No Anotacion": "",
+            "DOC (ESCRITURA)": ""
+        })
+        
+    return registros
+
+def main():
+    print("=== EXTRACTOR INTELIGENTE DE CERTIFICADOS DE TRADICIÓN Y LIBERTAD ===")
+    
+    ruta_carpeta = seleccionar_carpeta()
+    
+    if not ruta_carpeta:
+        print("No se seleccionó ninguna carpeta. Programa terminado.")
+        return
+        
+    print(f"Carpeta seleccionada: {ruta_carpeta}")
+    
+    archivos = [f for f in os.listdir(ruta_carpeta) if f.lower().endswith('.pdf')]
+    
+    if not archivos:
+        print("No se encontraron archivos .pdf en la carpeta seleccionada.")
+        return
+        
+    print(f"Se encontraron {len(archivos)} archivos PDF para procesar.\n")
+    
+    todo_el_data_pool = []
+    
+    for index, archivo in enumerate(archivos, start=1):
+        ruta_completa = os.path.join(ruta_carpeta, archivo)
+        print(f"[{index}/{len(archivos)}] Procesando: {archivo}...")
+        
+        try:
+            texto_extraido = extraer_texto_pdf(ruta_completa)
+            datos_archivo = analizar_folio(texto_extraido, archivo)
+            todo_el_data_pool.extend(datos_archivo)
+        except Exception as e:
+            print(f"❌ Error procesando el archivo {archivo}: {str(e)}")
+            todo_el_data_pool.append({
+                "municipio": "ERROR LECTURA",
+                "FMI": archivo,
+                "PRESENTA VENTAS (SI / NO)?": "ERROR",
+                "FECHA": "",
+                "CONCEPTO": f"No se pudo procesar el PDF",
+                "CUANTO": None,
+                "HA": None,
+                "m2": None,
+                "No Anotacion": "",
+                "DOC (ESCRITURA)": ""
+            })
+
+    columnas_ordenadas = [
+        "municipio", "FMI", "PRESENTA VENTAS (SI / NO)?", "FECHA", 
+        "CONCEPTO", "CUANTO", "HA", "m2", "No Anotacion", "DOC (ESCRITURA)"
+    ]
+    
+    df = pd.DataFrame(todo_el_data_pool)
+    df = df.reindex(columns=columnas_ordenadas)
+    
+    nombre_salida = "Resultado_Analisis_Folios.xlsx"
+    ruta_salida = os.path.join(ruta_carpeta, nombre_salida)
+    
+    try:
+        df.to_excel(ruta_salida, index=False, engine='openpyxl')
+        print(f"\n¡Proceso completado con éxito! 🎉")
+        print(f"El archivo consolidado se guardó en: {ruta_salida}")
+    except Exception as e:
+        print(f"❌ Error al guardar el archivo de Excel: {str(e)}")
+
+if __name__ == "__main__":
+    main()
